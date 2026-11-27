@@ -92,6 +92,9 @@ public sealed class JournalController(IMediator mediator, IFileStorageService fi
     [HttpPost("entries/sync")]
     public async Task<IActionResult> SyncEntries([FromBody] List<SyncJournalEntryItemRequest> items)
     {
+        if (items.Count > 100)
+            return BadRequest(new { error = "Se pueden sincronizar como máximo 100 entradas por lote." });
+
         var userId = User.GetUserId();
         var command = new SyncJournalEntriesCommand { UserId = userId, Items = items };
         var result = await mediator.SendAsync(command);
@@ -175,6 +178,12 @@ public sealed class JournalController(IMediator mediator, IFileStorageService fi
         if (!tagIsOwned)
             return NotFound();
 
+        var existing = await dbContext.EntryTags
+            .AsNoTracking()
+            .FirstOrDefaultAsync(et => et.EntryId == command.EntryId && et.TagId == command.TagId);
+        if (existing is not null)
+            return Ok(new EntryTagDto { Id = existing.Id, EntryId = existing.EntryId, TagId = existing.TagId });
+
         var result = await mediator.SendAsync(command);
         return result.IsSuccess ? Ok(result.Value) : BadRequest(new { error = result.Message });
     }
@@ -231,6 +240,20 @@ public sealed class JournalController(IMediator mediator, IFileStorageService fi
 
         var result = await mediator.SendAsync(command);
         return result.IsSuccess ? Ok(result.Value) : BadRequest(new { error = result.Message });
+    }
+
+    [HttpDelete("media/{id}")]
+    public async Task<IActionResult> DeleteMedia(int id)
+    {
+        var userId = User.GetUserId();
+
+        var media = await dbContext.Media.FirstOrDefaultAsync(m => m.Id == id && m.Entry.UserId == userId);
+        if (media is null)
+            return NotFound();
+
+        dbContext.Media.Remove(media);
+        await dbContext.SaveChangesAsync();
+        return NoContent();
     }
 
     [HttpPost("media/upload")]
