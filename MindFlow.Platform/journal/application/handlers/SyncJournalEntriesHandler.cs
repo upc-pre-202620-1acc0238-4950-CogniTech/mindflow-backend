@@ -1,5 +1,7 @@
 using Cortex.Mediator.Commands;
 using Microsoft.EntityFrameworkCore;
+using Mindflow_backend.AiIntegration.Application.Services;
+using Mindflow_backend.Journal.Domain.Services;
 using Mindflow_backend.Journal.Application.Commands;
 using Mindflow_backend.Journal.Application.Dtos;
 using Mindflow_backend.Journal.Application.Services;
@@ -16,9 +18,14 @@ namespace Mindflow_backend.Journal.Application.Handlers;
 /// </summary>
 public class SyncJournalEntriesHandler(
     AppDbContext dbContext,
-    IJournalSearchIndexer searchIndexer)
+    IJournalSearchIndexer searchIndexer,
+    IAiService aiService)
     : ICommandHandler<SyncJournalEntriesCommand, Result<List<SyncJournalEntryResultDto>>>
 {
+    /// <summary>Llamadas a la IA por lote; el resto de entradas usa la heurística local.</summary>
+    private const int MaxAiAnalysesPerBatch = 3;
+    private int _aiAnalyses;
+
     public async Task<Result<List<SyncJournalEntryResultDto>>> Handle(SyncJournalEntriesCommand request, CancellationToken ct)
     {
         var results = new List<SyncJournalEntryResultDto>(request.Items.Count);
@@ -60,14 +67,17 @@ public class SyncJournalEntriesHandler(
 
     private async Task<SyncJournalEntryResultDto> CreateAsync(int userId, SyncJournalEntryItemRequest item, CancellationToken ct)
     {
+        var (sentiment, aiResponse) = await ResolveSentimentAsync(item);
+
         var entry = new JournalEntry
         {
             UserId = userId,
             ClientId = item.ClientId,
-            Date = item.Date,
+            Date = item.Date == default ? DateOnly.FromDateTime(DateTime.UtcNow) : item.Date,
             Title = item.Title,
             Content = item.Content,
-            Sentiment = item.Sentiment,
+            Sentiment = sentiment,
+            AiResponse = aiResponse,
             Category = item.Category,
             HasPreview = item.Content.Length > 200
         };
@@ -94,11 +104,14 @@ public class SyncJournalEntriesHandler(
     private async Task<SyncJournalEntryResultDto> ApplyClientUpdateAsync(
         int userId, JournalEntry entry, SyncJournalEntryItemRequest item, CancellationToken ct)
     {
+        var (sentiment, aiResponse) = await ResolveSentimentAsync(item);
+        entry.AiResponse ??= aiResponse;
+
         entry.DeletedAt = null; // resurrects the entry if the client's edit is newer than a prior delete
-        entry.Date = item.Date;
+        if (item.Date != default) entry.Date = item.Date;
         entry.Title = item.Title;
         entry.Content = item.Content;
-        entry.Sentiment = item.Sentiment;
+        entry.Sentiment = sentiment;
         entry.Category = item.Category;
         entry.HasPreview = item.Content.Length > 200;
 
@@ -107,6 +120,24 @@ public class SyncJournalEntriesHandler(
         await searchIndexer.IndexAsync(entry, ct);
 
         return new SyncJournalEntryResultDto { ClientId = item.ClientId, Action = "updated", Entry = Map(entry) };
+    }
+
+    /// <summary>Nunca persiste "auto": lo resuelve con la IA (hasta el tope del lote) o con la heurística local.</summary>
+    private async Task<(string Sentiment, string? AiResponse)> ResolveSentimentAsync(SyncJournalEntryItemRequest item)
+    {
+        if (!SentimentDetector.IsAuto(item.Sentiment))
+            return (item.Sentiment.ToLowerInvariant(), null);
+
+        var text = $"{item.Title}\n{item.Content}".Trim();
+        if (_aiAnalyses < MaxAiAnalysesPerBatch)
+        {
+            _aiAnalyses++;
+            var analysis = await aiService.AnalyzeEntryAsync(text);
+            if (analysis is not null)
+                return (analysis.Value.Sentiment, analysis.Value.Response);
+        }
+
+        return (SentimentDetector.Detect(text), null);
     }
 
     private static JournalEntryDto Map(JournalEntry e) => new()

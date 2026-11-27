@@ -1,4 +1,5 @@
 using Cortex.Mediator.Commands;
+using Mindflow_backend.AiIntegration.Application.Services;
 using Mindflow_backend.Journal.Application.Commands;
 using Mindflow_backend.Journal.Application.Dtos;
 using Mindflow_backend.Journal.Application.Services;
@@ -13,7 +14,8 @@ namespace Mindflow_backend.Journal.Application.Handlers;
 public class UpdateJournalEntryHandler(
     IBaseRepository<JournalEntry> repository,
     IUnitOfWork unitOfWork,
-    IJournalSearchIndexer searchIndexer) : ICommandHandler<UpdateJournalEntryCommand, Result<JournalEntryDto>>
+    IJournalSearchIndexer searchIndexer,
+    IAiService aiService) : ICommandHandler<UpdateJournalEntryCommand, Result<JournalEntryDto>>
 {
     public async Task<Result<JournalEntryDto>> Handle(UpdateJournalEntryCommand request, CancellationToken ct)
     {
@@ -24,7 +26,10 @@ public class UpdateJournalEntryHandler(
 
         var sentiment = request.Sentiment;
         if (SentimentDetector.IsAuto(sentiment))
-            sentiment = SentimentDetector.Detect($"{request.Content} {request.Title}");
+        {
+            var text = $"{request.Title}\n{request.Content}".Trim();
+            sentiment = (await aiService.AnalyzeEntryAsync(text))?.Sentiment ?? SentimentDetector.Detect(text);
+        }
 
         entry.Title = request.Title;
         entry.Content = request.Content;

@@ -19,16 +19,26 @@ public class CreateJournalEntryHandler(
     public async Task<Result<JournalEntryDto>> Handle(CreateJournalEntryCommand request, CancellationToken ct)
     {
         var sentiment = request.Sentiment;
+        string? aiResponse;
 
         if (SentimentDetector.IsAuto(sentiment))
-            sentiment = SentimentDetector.Detect($"{request.Content} {request.Title}");
-
-        var aiResponse = await aiService.GenerateEmpathicResponseAsync(request.Content, sentiment);
+        {
+            // Gemini clasifica y responde en la misma llamada. Si no está disponible, la heurística
+            // local decide el sentimiento y no se vuelve a llamar (evita duplicar la espera).
+            var text = $"{request.Title}\n{request.Content}".Trim();
+            var analysis = await aiService.AnalyzeEntryAsync(text);
+            sentiment = analysis?.Sentiment ?? SentimentDetector.Detect(text);
+            aiResponse = analysis?.Response;
+        }
+        else
+        {
+            aiResponse = await aiService.GenerateEmpathicResponseAsync(request.Content, sentiment);
+        }
 
         var entry = new JournalEntry
         {
             UserId = request.UserId,
-            Date = request.Date,
+            Date = request.Date == default ? DateOnly.FromDateTime(DateTime.UtcNow) : request.Date,
             Title = request.Title,
             Content = request.Content,
             Sentiment = sentiment,
