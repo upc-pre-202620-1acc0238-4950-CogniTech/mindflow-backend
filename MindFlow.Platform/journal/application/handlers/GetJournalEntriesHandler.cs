@@ -23,11 +23,7 @@ public class GetJournalEntriesHandler(AppDbContext dbContext, ISearchTokenHasher
 
         bool ascending = request.Order?.ToLower() == "asc";
 
-        query = (request.Sort?.ToLower()) switch
-        {
-            "date" => ascending ? query.OrderBy(e => e.Date) : query.OrderByDescending(e => e.Date),
-            _ => ascending ? query.OrderBy(e => e.CreatedAt) : query.OrderByDescending(e => e.CreatedAt)
-        };
+        query = JournalEntryOrdering.Apply(query, request.Sort, ascending);
 
         if (!string.IsNullOrWhiteSpace(request.Q))
         {
