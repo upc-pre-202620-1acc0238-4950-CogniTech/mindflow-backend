@@ -194,7 +194,12 @@ var redisConnectionString = builder.Configuration.GetConnectionString("Redis")
 
 builder.Services.AddStackExchangeRedisCache(options =>
 {
-    options.Configuration = redisConnectionString;
+    // Short timeouts: the cache is optional, so a slow or unreachable Redis must not delay requests.
+    var redisOptions = RedisConnectionOptions.TryBuild(redisConnectionString);
+    if (redisOptions is not null)
+        options.ConfigurationOptions = redisOptions;
+    else
+        options.Configuration = redisConnectionString;
     options.InstanceName = "mindflow:";
 });
 builder.Services.AddScoped<ICacheService, RedisCacheService>();
