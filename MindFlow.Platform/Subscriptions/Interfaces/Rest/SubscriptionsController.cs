@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Mindflow_backend.Shared.Infrastructure.Persistence.EntityFrameworkCore.Configuration;
 using Mindflow_backend.Subscriptions.Domain.Entities;
+using Mindflow_backend.Subscriptions.Domain.Services;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Security.Cryptography;
@@ -14,6 +15,62 @@ public sealed class SubscriptionsController(AppDbContext db, IHttpClientFactory 
     [HttpGet("plans"), AllowAnonymous] public IActionResult Plans() => Ok(new[] { new { id = "freemium", price = 0m, currency = "USD", interval = (string?)null }, new { id = "premium", price = 4.99m, currency = "USD", interval = (string?)"month" } });
     [HttpGet("me"), Authorize] public async Task<IActionResult> Mine(CancellationToken ct) { var userId = Id(); return Ok(await db.Subscriptions.SingleOrDefaultAsync(x => x.UserId == userId, ct) ?? new Subscription { UserId = userId }); }
     [HttpPost("demo/plan/{plan}"), Authorize] public async Task<IActionResult> DemoPlan(string plan, CancellationToken ct) { if (!env.IsDevelopment() && !User.IsInRole("Admin")) return NotFound(); if (plan is not ("freemium" or "premium")) return BadRequest(); var userId = Id(); var sub = await db.Subscriptions.SingleOrDefaultAsync(x => x.UserId == userId, ct); if (sub is null) { sub = new Subscription { UserId = userId }; db.Subscriptions.Add(sub); } sub.Plan = plan; sub.Status = "active"; await db.SaveChangesAsync(ct); return Ok(sub); }
+    /// <summary>
+    ///     Switches the caller's plan. Going down to freemium is immediate (and cancels the Stripe
+    ///     subscription, if any). Going up to premium returns <c>409</c> with <c>checkout_required</c>
+    ///     when the Stripe checkout is configured, so the client pays through <c>checkout</c>; the
+    ///     webhook then activates premium. Without Stripe credentials the switch is applied directly.
+    /// </summary>
+    [HttpPost("plan"), Authorize]
+    public async Task<IActionResult> ChangePlan([FromBody] ChangePlanRequest request, CancellationToken ct)
+    {
+        if (!SubscriptionPlans.TryNormalize(request.Plan, out var requested))
+            return BadRequest(new { error = "El plan debe ser freemium o premium." });
+
+        var userId = Id();
+        var sub = await db.Subscriptions.SingleOrDefaultAsync(x => x.UserId == userId, ct);
+        var decision = SubscriptionPlans.DecideChange(
+            SubscriptionPlans.Effective(sub), requested, SubscriptionPlans.CheckoutConfigured(configuration));
+
+        if (decision == PlanChangeDecision.AlreadyOnPlan)
+            return Ok(sub ?? new Subscription { UserId = userId });
+
+        if (decision == PlanChangeDecision.CheckoutRequired)
+            return Conflict(new { error = "Para volver a Premium se requiere completar el pago.", checkout_required = true });
+
+        if (requested == SubscriptionPlans.Freemium && !string.IsNullOrWhiteSpace(sub?.StripeSubscriptionId)
+            && !await CancelStripeSubscriptionAsync(sub!.StripeSubscriptionId!, ct))
+            return Problem("No se pudo cancelar la suscripción de pago; el plan no se cambió.", statusCode: StatusCodes.Status502BadGateway);
+
+        if (sub is null) { sub = new Subscription { UserId = userId }; db.Subscriptions.Add(sub); }
+        sub.Plan = requested;
+        sub.Status = "active";
+        if (requested == SubscriptionPlans.Freemium) sub.StripeSubscriptionId = null;
+        await db.SaveChangesAsync(ct);
+        return Ok(sub);
+    }
+
+    /// <summary>Cancels a Stripe subscription. An already-canceled one (404) counts as done.</summary>
+    private async Task<bool> CancelStripeSubscriptionAsync(string stripeSubscriptionId, CancellationToken ct)
+    {
+        var secret = configuration["Stripe:SecretKey"];
+        if (string.IsNullOrWhiteSpace(secret)) return false;
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Delete, $"v1/subscriptions/{Uri.EscapeDataString(stripeSubscriptionId)}");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{secret}:")));
+            using var response = await clients.CreateClient("Stripe").SendAsync(request, ct);
+            if (response.IsSuccessStatusCode || response.StatusCode == System.Net.HttpStatusCode.NotFound) return true;
+            logger.LogWarning("Stripe subscription cancel returned {StatusCode}.", (int)response.StatusCode);
+            return false;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            logger.LogWarning(ex, "Could not cancel the Stripe subscription.");
+            return false;
+        }
+    }
+
     [HttpPost("checkout"), Authorize]
     public async Task<IActionResult> Checkout(CancellationToken ct)
     {
@@ -97,3 +154,6 @@ public sealed class SubscriptionsController(AppDbContext db, IHttpClientFactory 
     }
     private int Id() => User.GetUserId();
 }
+
+/// <summary>Body of <c>POST /api/v1/subscriptions/plan</c>.</summary>
+public sealed record ChangePlanRequest(string? Plan);
